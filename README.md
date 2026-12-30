@@ -41,6 +41,8 @@ Alternative (`layout = "camera_first"`):
 └── yard/2026-12/2026-12-29/yard_2026-12-29_14-15-00.jpg
 ```
 
+> **Note:** Filenames use local wall-clock time (`TZ`). In timezones with DST, captures during the repeated autumn fall-back hour can collide with the previous hour's filenames; set `TZ=UTC` if strict collision-free naming is required.
+
 ## Quick Start (Docker Compose)
 
 1. Create a site directory on your server (no git checkout needed):
@@ -50,13 +52,7 @@ Alternative (`layout = "camera_first"`):
    cd /srv/frigate-chronicle
    ```
 
-2. Download `compose.yaml`, `config.example.toml`, and `rclone.conf.example` from this repo. Copy `config.example.toml` → `config.toml` and `rclone.conf.example` → `rclone.conf`, edit them for your setup, and set your image/timezone via `.env` or a local `compose.override.yaml` (both gitignored):
-
-   ```bash
-   # Optional .env next to compose.yaml:
-   # FRIGATE_CHRONICLE_IMAGE=ghcr.io/<your-github-user>/frigate-chronicle:v0
-   # TZ=Europe/Berlin
-   ```
+2. Download `compose.yaml`, `config.example.toml`, and `rclone.conf.example` from this repo. Copy `config.example.toml` → `config.toml` and `rclone.conf.example` → `rclone.conf`, then edit `compose.yaml`, `config.toml`, and `rclone.conf` for your setup (for example, set `TZ` or pin a release tag such as `ghcr.io/borislav-draganov/frigate-chronicle:v0`).
 
 3. Keep `rclone.conf` private and readable by the non-root container user (UID `1000`, GID `1000`; automatic if created as your normal user):
 
@@ -71,9 +67,23 @@ Alternative (`layout = "camera_first"`):
    docker compose logs -f
    ```
 
+### Tailscale / MagicDNS
+
+If your NAS or remote target is reachable over Tailscale using MagicDNS hostnames, uncomment the host-networking and DNS block in `compose.yaml` and replace `<your-tailnet>.ts.net` with your tailnet domain:
+
+```yaml
+    network_mode: host
+    dns:
+      - 100.100.100.100
+    dns_search:
+      - <your-tailnet>.ts.net
+```
+
+Pair `dns: [100.100.100.100]` with `network_mode: host` so the container can reach Tailscale's local resolver directly. Note that while set as the sole DNS server, all container DNS queries flow through MagicDNS (which forwards non-tailnet domains upstream while `tailscaled` is running).
+
 ### Keeping Multiple Servers Synced
 
-Push code changes or tag a release (e.g. `git tag v0.2.0 && git push --tags`). GitHub Actions runs tests, clippy, and publishes multi-arch images to `ghcr.io/<you>/frigate-chronicle`.
+Push code changes or tag a release (e.g. `git tag v0.2.0 && git push --tags`). GitHub Actions runs tests, clippy, and publishes native multi-arch images (`linux/amd64` and `linux/arm64`) to `ghcr.io/borislav-draganov/frigate-chronicle`.
 
 On each server:
 
@@ -81,7 +91,7 @@ On each server:
 docker compose pull && docker compose up -d
 ```
 
-For hands-off updates, pin the major tag (e.g. `:v0` or `:v1`) in `compose.yaml` (or `.env`) and enable opt-in Watchtower updates via the included label.
+For hands-off updates, pin a semver tag (e.g. `:v0` or `:v1`) in `compose.yaml` rather than `:latest` and opt in by uncommenting the Watchtower label.
 
 ## CLI Reference
 
