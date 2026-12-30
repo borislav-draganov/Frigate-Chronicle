@@ -1,0 +1,27 @@
+services:
+  frigate-chronicle:
+    image: ${FRIGATE_CHRONICLE_IMAGE:-ghcr.io/owner/frigate-chronicle:latest}
+    container_name: frigate-chronicle
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-UTC}
+      # Optional overrides (take precedence over config.toml):
+      # - FRIGATE_URL=http://frigate:5000
+      # - RCLONE_REMOTE=my-nas
+      # - RCLONE_DEST=Frigate/Site1
+    volumes:
+      - ./config.toml:/app/config.toml:ro
+      # Drop `:ro` for OAuth remotes (e.g. Google Drive, OneDrive) that refresh tokens in-place.
+      - ./rclone.conf:/app/rclone.conf:ro
+      - frigate_chronicle_data:/data
+    # Attach to the same Docker network as Frigate:
+    # networks:
+    #   - frigate
+    # Or set `network_mode: host` (e.g. in compose.override.yaml) if Frigate is
+    # bound to 127.0.0.1:5000 or your NAS is reached over a host VPN like Tailscale.
+    labels:
+      # Optional Watchtower opt-in auto-update:
+      - "com.centurylinklabs.watchtower.enable=true"
+
+volumes:
+  frigate_chronicle_data:
