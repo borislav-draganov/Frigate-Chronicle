@@ -1,0 +1,27 @@
+# Example rclone configuration for frigate-chronicle.
+# Copy to rclone.conf (keep permissions 0600 and NEVER commit it!).
+# You can also generate this interactively with: rclone config
+
+# Example: Synology / Linux server over SFTP
+# [my-nas]
+# type = sftp
+# host = 192.168.1.50
+# user = frigate-archive
+# port = 22
+# key_file = /app/id_ed25519
+
+# Example: WebDAV
+# [my-nas]
+# type = webdav
+# url = https://nas.example.com:5006
+# vendor = other
+# user = frigate-archive
+# pass = <obscured-password-from-rclone-obscure>
+
+# Example: S3-compatible object storage
+# [my-nas]
+# type = s3
+# provider = Other
+# endpoint = https://s3.example.com
+# access_key_id = <key>
+# secret_access_key = <secret>

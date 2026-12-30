@@ -1,0 +1,83 @@
+# frigate-chronicle example configuration
+# Copy to config.toml and adjust for your Frigate instance and rclone remote.
+
+[frigate]
+url = "http://frigate:5000"
+# Request recording frames slightly in the past so Frigate finishes indexing.
+recording_delay = "60s"
+# JPEG quality used only for the fallback /api/<cam>/latest.jpg image.
+latest_quality = 90
+timeout = "20s"
+retries = 2
+retry_delay = "2s"
+max_workers = 6
+# Skip falling back to /latest.jpg when Frigate reports camera_fps == 0
+# (avoids archiving Frigate's "No frames have been received" placeholder).
+skip_offline = true
+
+[storage]
+# "date_first":   YYYY-MM/YYYY-MM-DD/<camera>/<camera>_YYYY-MM-DD_HH-MM-SS.jpg
+# "camera_first": <camera>/YYYY-MM/YYYY-MM-DD/<camera>_YYYY-MM-DD_HH-MM-SS.jpg
+layout = "date_first"
+# Relative paths are resolved against the directory containing config.toml.
+# In Docker these are overridden by STORAGE_QUEUE_DIR=/data/queue and STORAGE_STATE_DIR=/data/state.
+queue_dir = "queue"
+state_dir = "state"
+
+[rclone]
+enabled = true
+config = "rclone.conf"
+remote = "my-nas"
+dest = "Frigate/Site1"
+# Batch uploads ("0s" uploads immediately whenever new files are queued).
+upload_interval = "0s"
+transfers = 4
+retries = 3
+low_level_retries = 10
+contimeout = "10s"
+timeout = "60s"
+extra_args = []
+
+[cameras]
+default_interval = "15m"
+# Discover enabled cameras automatically from Frigate's /api/config.
+auto_discover = true
+# Used only when auto_discover = false.
+include = []
+# Cameras to skip entirely.
+exclude = []
+# Optional fixed slot order for birdseye (remaining cameras follow alphabetically).
+order = []
+
+[cameras.intervals]
+# Override individual camera frequencies here:
+# driveway = "5m"
+# front    = "5m"
+# solar    = "1h"
+
+[birdseye]
+enabled = true
+name = "birdseye"
+# Independent duration (e.g. "15m", "1h"), or "any" (whenever any camera captures),
+# or "all" (only when all cameras align on their LCM cadence).
+interval = "15m"
+# "fresh":  temp-fetch non-due cameras so all tiles share the exact same timestamp.
+# "cached": reuse the last archived JPEG for non-due cameras.
+source = "fresh"
+# Empty = include all active cameras.
+cameras = []
+# 0 = automatic grid (2x2, 3x2, 3x3, ...). Or set a fixed column count.
+columns = 0
+tile_width = 1280
+tile_height = 720
+gap = 4
+jpeg_quality = 88
+label = true
+# Label placement when label = true:
+# "top_left", "top_center", "top_right", "bottom_left", "bottom_center", "bottom_right".
+label_position = "bottom_left"
+offline_placeholder = true
+
+[daemon]
+# Seconds past each minute boundary to wake up in daemon mode.
+tick_offset_secs = 5
