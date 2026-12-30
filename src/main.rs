@@ -7,13 +7,14 @@ mod state;
 mod storage;
 mod uploader;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{Local, TimeZone, Utc};
@@ -26,10 +27,35 @@ use crate::birdseye::{compose_birdseye, BirdseyeTileInput};
 use crate::cli::Cli;
 use crate::config::{BirdseyeSchedule, BirdseyeSource, Config};
 use crate::frigate::{CapturedFrame, FetchOutcome, FrameKind, FrigateClient};
-use crate::scheduler::{birdseye_state_key, build_tick_plan, resolve_camera_list, BirdseyePlan, TickPlan};
+use crate::scheduler::{
+    birdseye_state_key, build_tick_plan, is_birdseye_state_key, resolve_camera_list, BirdseyePlan,
+    TickPlan,
+};
 use crate::state::{acquire_lock, ensure_private_dir, touch_heartbeat, State};
 use crate::storage::{count_queued_files, relative_snapshot_path, write_atomic_to_queue};
 use crate::uploader::{run_rclone_move, should_upload};
+
+#[derive(Default)]
+struct WorkerPool {
+    pool: Option<(usize, rayon::ThreadPool)>,
+}
+
+impl WorkerPool {
+    fn get_or_rebuild(&mut self, max_workers: usize) -> Result<&rayon::ThreadPool> {
+        let desired = max_workers.max(1);
+        let needs_build = self.pool.as_ref().is_none_or(|(size, _)| *size != desired);
+
+        if needs_build {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(desired)
+                .build()
+                .context("failed to build worker thread pool")?;
+            self.pool = Some((desired, pool));
+        }
+
+        Ok(&self.pool.as_ref().expect("worker pool initialized").1)
+    }
+}
 
 struct TickOutcome {
     had_errors: bool,
@@ -71,10 +97,13 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if cli.once || cli.dry_run {
-        let outcome = run_tick(&cfg, &cli)?;
+        let mut pool = WorkerPool::default();
+        let outcome = run_tick(&cfg, &cli, &mut pool)?;
+
         if outcome.had_errors {
             anyhow::bail!("tick completed with errors");
         }
+
         return Ok(());
     }
 
@@ -87,6 +116,9 @@ fn run(cli: Cli) -> Result<()> {
         .context("failed to install signal handler")?;
     }
 
+    let mut pool = WorkerPool::default();
+    let mut first_tick = true;
+
     info!(
         config = %cli.config.display(),
         layout = ?cfg.storage.layout,
@@ -96,21 +128,27 @@ fn run(cli: Cli) -> Result<()> {
     );
 
     while !shutdown.load(Ordering::SeqCst) {
-        match Config::load(&cli.config, require_remote) {
-            Ok(reloaded) => {
-                cfg = reloaded;
-            }
-            Err(err) => {
-                warn!(error = %format!("{err:#}"), "failed to reload config; keeping previous valid config");
+        if first_tick {
+            first_tick = false;
+        } else {
+            match Config::load(&cli.config, require_remote) {
+                Ok(reloaded) => {
+                    cfg = reloaded;
+                }
+                Err(err) => {
+                    warn!(error = %format!("{err:#}"), "failed to reload config; keeping previous valid config");
+                }
             }
         }
 
         if let Err(err) = touch_heartbeat(&cfg.storage.state_dir) {
             warn!(error = %format!("{err:#}"), "failed to update heartbeat");
         }
-        if let Err(err) = run_tick(&cfg, &cli) {
+
+        if let Err(err) = run_tick(&cfg, &cli, &mut pool) {
             error!(error = %format!("{err:#}"), "tick failed");
         }
+
         if let Err(err) = touch_heartbeat(&cfg.storage.state_dir) {
             warn!(error = %format!("{err:#}"), "failed to update heartbeat");
         }
@@ -123,20 +161,26 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn sleep_until_next_minute(shutdown: &AtomicBool, offset_secs: u64) {
-    let now = Utc::now().timestamp();
-    let this_minute = now.div_euclid(60) * 60 + offset_secs as i64;
-    let target = if this_minute > now {
-        this_minute
+    let now_ms = Utc::now().timestamp_millis();
+    let offset_ms = (offset_secs as i64) * 1000;
+    let this_minute_ms = now_ms.div_euclid(60_000) * 60_000 + offset_ms;
+    let target_ms = if this_minute_ms > now_ms {
+        this_minute_ms
     } else {
-        this_minute + 60
+        this_minute_ms + 60_000
     };
-    let wait_secs = (target - now).max(1) as u64;
-    let total_steps = wait_secs * 2;
-    for _ in 0..total_steps {
-        if shutdown.load(Ordering::SeqCst) {
+    let wait_ms = (target_ms - now_ms).max(1) as u64;
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let now = Instant::now();
+
+        if now >= deadline {
             break;
         }
-        thread::sleep(Duration::from_millis(500));
+
+        let remaining = deadline - now;
+        thread::sleep(remaining.min(Duration::from_millis(500)));
     }
 }
 
@@ -172,8 +216,11 @@ fn print_status(cfg: &Config) -> Result<()> {
                 state
                     .last_slot
                     .keys()
-                    .filter(|k| !k.starts_with("__birdseye__:"))
+                    .chain(state.last_skipped_slot.keys())
+                    .filter(|k| !is_birdseye_state_key(k))
                     .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .collect()
             }
         }
@@ -237,7 +284,22 @@ fn print_status(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn run_tick(cfg: &Config, cli: &Cli) -> Result<TickOutcome> {
+fn discover_active_cameras(cfg: &Config, client: &FrigateClient) -> Result<Vec<String>> {
+    let discovered = if cfg.cameras.auto_discover {
+        client.discover_cameras()?
+    } else {
+        Vec::new()
+    };
+    let active_cameras = resolve_camera_list(&discovered, cfg);
+
+    if active_cameras.is_empty() {
+        anyhow::bail!("no active Frigate cameras found");
+    }
+
+    Ok(active_cameras)
+}
+
+fn run_tick(cfg: &Config, cli: &Cli, worker_pool: &mut WorkerPool) -> Result<TickOutcome> {
     let _lock = if cli.dry_run {
         None
     } else {
@@ -260,21 +322,13 @@ fn run_tick(cfg: &Config, cli: &Cli) -> Result<TickOutcome> {
     let now_epoch = Utc::now().timestamp();
 
     if cli.dry_run {
-        let discovered = if cfg.cameras.auto_discover {
-            client.discover_cameras()?
-        } else {
-            Vec::new()
-        };
-        let active_cameras = resolve_camera_list(&discovered, cfg);
-        if active_cameras.is_empty() {
-            anyhow::bail!("no active Frigate cameras found");
-        }
+        let active_cameras = discover_active_cameras(cfg, &client)?;
         let plan = build_tick_plan(now_epoch, &active_cameras, cfg, &state, cli.force);
         log_dry_run(cfg, &plan, &state, cli, now_epoch);
         return Ok(TickOutcome { had_errors: false });
     }
 
-    let mut had_errors = match run_capture_phase(cfg, cli, &client, now_epoch, &mut state) {
+    let mut had_errors = match run_capture_phase(cfg, cli, &client, worker_pool, now_epoch, &mut state) {
         Ok(capture_errors) => capture_errors,
         Err(err) => {
             error!(error = %format!("{err:#}"), "capture phase failed; will still attempt to upload queued files");
@@ -293,26 +347,20 @@ fn run_capture_phase(
     cfg: &Config,
     cli: &Cli,
     client: &FrigateClient,
+    worker_pool: &mut WorkerPool,
     now_epoch: i64,
     state: &mut State,
 ) -> Result<bool> {
-    let discovered = if cfg.cameras.auto_discover {
-        client.discover_cameras()?
-    } else {
-        Vec::new()
-    };
-    let active_cameras = resolve_camera_list(&discovered, cfg);
-    if active_cameras.is_empty() {
-        anyhow::bail!("no active Frigate cameras found");
-    }
-
+    let active_cameras = discover_active_cameras(cfg, client)?;
     let plan = build_tick_plan(now_epoch, &active_cameras, cfg, state, cli.force);
+
     if !plan.has_work() {
         debug!("no captures due this tick");
         return Ok(false);
     }
 
-    let batch = fetch_planned_frames(cfg, client, &plan)?;
+    let pool = worker_pool.get_or_rebuild(cfg.frigate.max_workers)?;
+    let batch = fetch_planned_frames(cfg, client, pool, &plan);
     let tmp_dir = State::tmp_dir(&cfg.storage.state_dir);
     let cache_enabled = cfg.birdseye.enabled && cfg.birdseye.source == BirdseyeSource::Cached;
 
@@ -320,7 +368,7 @@ fn run_capture_phase(
     let (archive_dirty, archive_errors) = archive_frames(
         cfg,
         &plan,
-        &batch.frames,
+        &batch,
         &tmp_dir,
         cache_enabled,
         state,
@@ -351,8 +399,9 @@ fn run_capture_phase(
 fn fetch_planned_frames(
     cfg: &Config,
     client: &FrigateClient,
+    pool: &rayon::ThreadPool,
     plan: &TickPlan,
-) -> Result<FetchBatch> {
+) -> FetchBatch {
     let camera_fps = if cfg.frigate.skip_offline {
         match client.fetch_camera_fps() {
             Ok(map) => map,
@@ -372,11 +421,6 @@ fn fetch_planned_frames(
         fetch_count = fetch_keys.len(),
         "starting capture tick"
     );
-
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.frigate.max_workers.max(1))
-        .build()
-        .context("failed to build worker thread pool")?;
 
     let results: Vec<((String, i64), Result<FetchOutcome>)> = pool.install(|| {
         fetch_keys
@@ -416,13 +460,13 @@ fn fetch_planned_frames(
         }
     }
 
-    Ok(batch)
+    batch
 }
 
 fn archive_frames(
     cfg: &Config,
     plan: &TickPlan,
-    fetched_frames: &BTreeMap<(String, i64), CapturedFrame>,
+    batch: &FetchBatch,
     tmp_dir: &Path,
     cache_enabled: bool,
     state: &mut State,
@@ -431,10 +475,19 @@ fn archive_frames(
     let mut had_errors = false;
 
     for (cam, slot) in &plan.archive_targets {
-        let Some(frame) = fetched_frames.get(&(cam.clone(), *slot)) else {
+        let key = (cam.clone(), *slot);
+
+        if batch.skipped_offline.contains(&key) {
+            state.last_skipped_slot.insert(cam.clone(), *slot);
+            state_dirty = true;
+            continue;
+        }
+
+        let Some(frame) = batch.frames.get(&key) else {
             continue;
         };
         let rel_path = relative_snapshot_path(cfg.storage.layout, cam, frame.captured_at);
+
         match write_atomic_to_queue(&cfg.storage.queue_dir, tmp_dir, &rel_path, &frame.bytes) {
             Ok(_) => {
                 let kind_label = match frame.kind {
@@ -443,17 +496,19 @@ fn archive_frames(
                 };
                 info!(camera = %cam, kind = kind_label, path = %rel_path.display(), "queued snapshot");
                 state.last_slot.insert(cam.clone(), *slot);
+                state.last_skipped_slot.remove(cam);
                 state_dirty = true;
-                if cache_enabled {
-                    if let Err(err) = state.save_cached_frame(
+
+                if cache_enabled
+                    && let Err(err) = state.save_cached_frame(
                         &cfg.storage.state_dir,
                         cam,
                         &frame.bytes,
                         frame.captured_at,
                         frame.kind == FrameKind::LiveFallback,
-                    ) {
-                        warn!(camera = %cam, error = %format!("{err:#}"), "failed to update local frame cache");
-                    }
+                    )
+                {
+                    warn!(camera = %cam, error = %format!("{err:#}"), "failed to update local frame cache");
                 }
             }
             Err(err) => {
@@ -466,43 +521,45 @@ fn archive_frames(
     (state_dirty, had_errors)
 }
 
-fn resolve_birdseye_tile(
+fn resolve_birdseye_tile<'a>(
     cam: &str,
     birdseye_plan: &BirdseyePlan,
     archive_targets: &BTreeMap<String, i64>,
-    fetched_frames: &BTreeMap<(String, i64), CapturedFrame>,
+    fetched_frames: &'a BTreeMap<(String, i64), CapturedFrame>,
     state_dir: &Path,
     state: &State,
-) -> BirdseyeTileInput {
+) -> BirdseyeTileInput<'a> {
     let slot = birdseye_plan.slot_epoch;
+
     if let Some(frame) = fetched_frames.get(&(cam.to_string(), slot)) {
         return BirdseyeTileInput {
             camera: cam.to_string(),
-            image_bytes: Some(frame.bytes.clone()),
+            image_bytes: Some(Cow::Borrowed(frame.bytes.as_slice())),
             captured_at: Some(frame.captured_at),
             tag: (frame.kind == FrameKind::LiveFallback).then_some("LIVE"),
         };
     }
 
     if birdseye_plan.source == BirdseyeSource::Cached {
-        if let Some(archive_slot) = archive_targets.get(cam) {
-            if let Some(frame) = fetched_frames.get(&(cam.to_string(), *archive_slot)) {
-                return BirdseyeTileInput {
-                    camera: cam.to_string(),
-                    image_bytes: Some(frame.bytes.clone()),
-                    captured_at: Some(frame.captured_at),
-                    tag: Some(if frame.kind == FrameKind::LiveFallback {
-                        "LIVE/CACHED"
-                    } else {
-                        "CACHED"
-                    }),
-                };
-            }
+        if let Some(archive_slot) = archive_targets.get(cam)
+            && let Some(frame) = fetched_frames.get(&(cam.to_string(), *archive_slot))
+        {
+            return BirdseyeTileInput {
+                camera: cam.to_string(),
+                image_bytes: Some(Cow::Borrowed(frame.bytes.as_slice())),
+                captured_at: Some(frame.captured_at),
+                tag: Some(if frame.kind == FrameKind::LiveFallback {
+                    "LIVE/CACHED"
+                } else {
+                    "CACHED"
+                }),
+            };
         }
+
         if let Some((bytes, meta)) = state.load_cached_frame(state_dir, cam) {
             return BirdseyeTileInput {
                 camera: cam.to_string(),
-                image_bytes: Some(bytes),
+                image_bytes: Some(Cow::Owned(bytes)),
                 captured_at: Some(meta.captured_at),
                 tag: Some(if meta.is_fallback {
                     "LIVE/CACHED"
@@ -533,25 +590,25 @@ fn compose_and_queue_birdseye(
 
     if birdseye_plan.source == BirdseyeSource::Cached {
         for cam in &birdseye_plan.cameras {
-            if !archive_targets.contains_key(cam) {
-                if let Some(frame) = batch.frames.get(&(cam.clone(), birdseye_plan.slot_epoch)) {
-                    if let Err(err) = state.save_cached_frame(
-                        &cfg.storage.state_dir,
-                        cam,
-                        &frame.bytes,
-                        frame.captured_at,
-                        frame.kind == FrameKind::LiveFallback,
-                    ) {
-                        warn!(camera = %cam, error = %format!("{err:#}"), "failed to seed local frame cache");
-                    } else {
-                        state_dirty = true;
-                    }
+            if !archive_targets.contains_key(cam)
+                && let Some(frame) = batch.frames.get(&(cam.clone(), birdseye_plan.slot_epoch))
+            {
+                if let Err(err) = state.save_cached_frame(
+                    &cfg.storage.state_dir,
+                    cam,
+                    &frame.bytes,
+                    frame.captured_at,
+                    frame.kind == FrameKind::LiveFallback,
+                ) {
+                    warn!(camera = %cam, error = %format!("{err:#}"), "failed to seed local frame cache");
+                } else {
+                    state_dirty = true;
                 }
             }
         }
     }
 
-    let tiles: Vec<BirdseyeTileInput> = birdseye_plan
+    let tiles: Vec<BirdseyeTileInput<'_>> = birdseye_plan
         .cameras
         .iter()
         .map(|cam| {
@@ -567,18 +624,34 @@ fn compose_and_queue_birdseye(
         .collect();
 
     let available_tiles = tiles.iter().filter(|t| t.image_bytes.is_some()).count();
+    let bkey = birdseye_state_key(&birdseye_plan.name);
+
     if available_tiles == 0 {
-        let all_offline = birdseye_plan
-            .cameras
-            .iter()
-            .all(|cam| batch.skipped_offline.contains(&(cam.clone(), birdseye_plan.slot_epoch)));
+        let all_offline = birdseye_plan.cameras.iter().all(|cam| {
+            if batch.skipped_offline.contains(&(cam.clone(), birdseye_plan.slot_epoch)) {
+                return true;
+            }
+
+            if birdseye_plan.source == BirdseyeSource::Cached
+                && let Some(&archive_slot) = archive_targets.get(cam)
+            {
+                return batch.skipped_offline.contains(&(cam.clone(), archive_slot));
+            }
+
+            false
+        });
+
         if all_offline {
             warn!(
                 birdseye = %birdseye_plan.name,
                 "skipping birdseye: all cameras are offline"
             );
-            return (state_dirty, false);
+            state
+                .last_skipped_slot
+                .insert(bkey, birdseye_plan.slot_epoch);
+            return (true, false);
         }
+
         error!(
             birdseye = %birdseye_plan.name,
             "skipping birdseye: no camera frames available"
@@ -587,24 +660,24 @@ fn compose_and_queue_birdseye(
     }
 
     match compose_birdseye(&tiles, &cfg.birdseye) {
-        Ok(jpeg) => {
+        Ok(composed) => {
             let rel_path = relative_snapshot_path(
                 cfg.storage.layout,
                 &birdseye_plan.name,
                 birdseye_plan.slot_epoch,
             );
-            match write_atomic_to_queue(&cfg.storage.queue_dir, tmp_dir, &rel_path, &jpeg) {
+
+            match write_atomic_to_queue(&cfg.storage.queue_dir, tmp_dir, &rel_path, &composed.jpeg) {
                 Ok(_) => {
                     info!(
                         birdseye = %birdseye_plan.name,
-                        tiles = available_tiles,
+                        tiles = composed.decoded_tiles,
                         total_slots = tiles.len(),
                         path = %rel_path.display(),
                         "queued birdseye"
                     );
-                    state
-                        .last_slot
-                        .insert(birdseye_state_key(&birdseye_plan.name), birdseye_plan.slot_epoch);
+                    state.last_slot.insert(bkey.clone(), birdseye_plan.slot_epoch);
+                    state.last_skipped_slot.remove(&bkey);
                     (true, false)
                 }
                 Err(err) => {
@@ -687,9 +760,118 @@ fn log_dry_run(cfg: &Config, plan: &TickPlan, state: &State, cli: &Cli, now_epoc
             cli.once || cli.force,
         );
     if would_upload {
-        info!(
-            remote = %format!("{}:{}", cfg.rclone.remote, cfg.rclone.dest),
-            "would run rclone move"
+        if cfg.rclone.remote.is_empty() {
+            warn!("rclone.enabled = true but rclone.remote is empty; non-dry-run execution will fail validation");
+        } else {
+            info!(
+                remote = %format!("{}:{}", cfg.rclone.remote, cfg.rclone.dest),
+                "would run rclone move"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_birdseye_tile_handles_fresh_archive_and_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        state
+            .save_cached_frame(dir.path(), "disk_cam", b"disk-bytes", 500, false)
+            .unwrap();
+
+        let mut fetched = BTreeMap::new();
+        fetched.insert(
+            ("fresh_cam".to_string(), 900),
+            CapturedFrame {
+                bytes: b"fresh-bytes".to_vec(),
+                captured_at: 900,
+                kind: FrameKind::LiveFallback,
+            },
+        );
+        fetched.insert(
+            ("archive_cam".to_string(), 840),
+            CapturedFrame {
+                bytes: b"archive-bytes".to_vec(),
+                captured_at: 840,
+                kind: FrameKind::Recording,
+            },
+        );
+
+        let mut archive_targets = BTreeMap::new();
+        archive_targets.insert("archive_cam".to_string(), 840);
+
+        let plan = BirdseyePlan {
+            name: "birdseye".to_string(),
+            slot_epoch: 900,
+            cameras: vec![
+                "fresh_cam".to_string(),
+                "archive_cam".to_string(),
+                "disk_cam".to_string(),
+            ],
+            source: BirdseyeSource::Cached,
+        };
+
+        let fresh = resolve_birdseye_tile("fresh_cam", &plan, &archive_targets, &fetched, dir.path(), &state);
+        assert_eq!(fresh.image_bytes.as_deref(), Some(b"fresh-bytes".as_slice()));
+        assert_eq!(fresh.tag, Some("LIVE"));
+
+        let archived = resolve_birdseye_tile("archive_cam", &plan, &archive_targets, &fetched, dir.path(), &state);
+        assert_eq!(archived.image_bytes.as_deref(), Some(b"archive-bytes".as_slice()));
+        assert_eq!(archived.tag, Some("CACHED"));
+
+        let from_disk = resolve_birdseye_tile("disk_cam", &plan, &archive_targets, &fetched, dir.path(), &state);
+        assert_eq!(from_disk.image_bytes.as_deref(), Some(b"disk-bytes".as_slice()));
+        assert_eq!(from_disk.captured_at, Some(500));
+        assert_eq!(from_disk.tag, Some("CACHED"));
+    }
+
+    #[test]
+    fn compose_and_queue_birdseye_treats_misaligned_cached_offline_cameras_as_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.storage.queue_dir = dir.path().join("queue");
+        cfg.storage.state_dir = dir.path().join("state");
+        cfg.birdseye.source = BirdseyeSource::Cached;
+
+        let plan = BirdseyePlan {
+            name: "birdseye".to_string(),
+            slot_epoch: 900,
+            cameras: vec!["cam_7m".to_string()],
+            source: BirdseyeSource::Cached,
+        };
+        let mut archive_targets = BTreeMap::new();
+        archive_targets.insert("cam_7m".to_string(), 840);
+
+        let mut skipped_offline = BTreeSet::new();
+        skipped_offline.insert(("cam_7m".to_string(), 840));
+        let batch = FetchBatch {
+            frames: BTreeMap::new(),
+            skipped_offline,
+            had_errors: false,
+        };
+
+        let mut state = State::default();
+        let tmp_dir = State::tmp_dir(&cfg.storage.state_dir);
+        let (dirty, had_errors) = compose_and_queue_birdseye(
+            &cfg,
+            &plan,
+            &archive_targets,
+            &batch,
+            &tmp_dir,
+            &mut state,
+        );
+
+        assert!(dirty);
+        assert!(!had_errors);
+        assert_eq!(
+            state
+                .last_skipped_slot
+                .get(&birdseye_state_key("birdseye")),
+            Some(&900)
         );
     }
 }

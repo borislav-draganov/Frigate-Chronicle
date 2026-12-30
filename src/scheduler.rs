@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::config::{BirdseyeSchedule, BirdseyeSource, Config};
+use tracing::warn;
+
+use crate::config::{is_valid_path_segment, BirdseyeSchedule, BirdseyeSource, Config};
 use crate::state::State;
+
+pub const BIRDSEYE_STATE_PREFIX: &str = "__birdseye__:";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchPurpose {
@@ -44,7 +48,18 @@ pub fn resolve_camera_list(discovered: &[String], config: &Config) -> Vec<String
     let excluded: BTreeSet<&str> = config.cameras.exclude.iter().map(String::as_str).collect();
     let available: BTreeSet<String> = base
         .into_iter()
-        .filter(|name| !name.is_empty() && !excluded.contains(name.as_str()))
+        .filter(|name| {
+            if excluded.contains(name.as_str()) {
+                return false;
+            }
+
+            if !is_valid_path_segment(name) {
+                warn!(camera = %name, "ignoring camera with invalid path/URL name");
+                return false;
+            }
+
+            true
+        })
         .collect();
 
     let mut ordered = Vec::with_capacity(available.len());
@@ -83,6 +98,15 @@ pub fn compute_slot(effective_now: i64, interval_secs: i64) -> i64 {
     effective_now.div_euclid(interval_secs) * interval_secs
 }
 
+fn slot_is_due(state: &State, key: &str, slot: i64, force: bool) -> bool {
+    force
+        || (state.last_slot.get(key).is_none_or(|&last| slot > last)
+            && state
+                .last_skipped_slot
+                .get(key)
+                .is_none_or(|&skipped| slot > skipped))
+}
+
 pub fn build_tick_plan(
     now_epoch: i64,
     active_cameras: &[String],
@@ -101,8 +125,8 @@ pub fn build_tick_plan(
     for cam in active_cameras {
         let interval_secs = config.interval_for_camera(cam).as_secs() as i64;
         let slot = compute_slot(effective_now, interval_secs);
-        let is_due = force || state.last_slot.get(cam).is_none_or(|&last| slot > last);
-        if is_due {
+
+        if slot_is_due(state, cam, slot, force) {
             plan.archive_targets.insert(cam.clone(), slot);
             plan.fetches
                 .entry((cam.clone(), slot))
@@ -113,30 +137,22 @@ pub fn build_tick_plan(
 
     if config.birdseye.enabled {
         let birdseye_cams = resolve_birdseye_cameras(active_cameras, config);
+
         if !birdseye_cams.is_empty() {
             let birdseye_key = birdseye_state_key(&config.birdseye.name);
             let birdseye_slot = match config.birdseye.interval {
                 BirdseyeSchedule::Duration(dur) => {
                     let slot = compute_slot(effective_now, dur.as_secs() as i64);
-                    let due = force
-                        || state
-                            .last_slot
-                            .get(&birdseye_key)
-                            .is_none_or(|&last| slot > last);
-                    due.then_some(slot)
+                    slot_is_due(state, &birdseye_key, slot, force).then_some(slot)
                 }
                 BirdseyeSchedule::Any => {
                     let due_max = birdseye_cams
                         .iter()
                         .filter_map(|cam| plan.archive_targets.get(cam).copied())
                         .max();
+
                     if let Some(slot) = due_max {
-                        let not_seen = force
-                            || state
-                                .last_slot
-                                .get(&birdseye_key)
-                                .is_none_or(|&last| slot > last);
-                        not_seen.then_some(slot)
+                        slot_is_due(state, &birdseye_key, slot, force).then_some(slot)
                     } else if force {
                         let min_interval = birdseye_cams
                             .iter()
@@ -153,14 +169,17 @@ pub fn build_tick_plan(
                         let secs = config.interval_for_camera(cam).as_secs() as i64;
                         lcm_checked(acc, secs)
                     });
+
+                    if lcm_secs.is_none() {
+                        warn!(
+                            birdseye = %config.birdseye.name,
+                            "birdseye interval 'all' overflowed while computing LCM; skipping birdseye"
+                        );
+                    }
+
                     lcm_secs.and_then(|secs| {
                         let slot = compute_slot(effective_now, secs);
-                        let due = force
-                            || state
-                                .last_slot
-                                .get(&birdseye_key)
-                                .is_none_or(|&last| slot > last);
-                        due.then_some(slot)
+                        slot_is_due(state, &birdseye_key, slot, force).then_some(slot)
                     })
                 }
             };
@@ -201,8 +220,12 @@ pub fn build_tick_plan(
     plan
 }
 
+pub fn is_birdseye_state_key(key: &str) -> bool {
+    key.starts_with(BIRDSEYE_STATE_PREFIX)
+}
+
 pub fn birdseye_state_key(name: &str) -> String {
-    format!("__birdseye__:{name}")
+    format!("{BIRDSEYE_STATE_PREFIX}{name}")
 }
 
 fn gcd(mut a: i64, mut b: i64) -> i64 {
@@ -379,5 +402,43 @@ mod tests {
         );
         let plan_second = build_tick_plan(960, &cams, &cfg, &state, false);
         assert!(!plan_second.fetches.contains_key(&("solar".to_string(), 900)));
+    }
+
+    #[test]
+    fn resolve_camera_list_filters_invalid_names() {
+        let cfg = Config::default();
+        let discovered = vec![
+            "front".to_string(),
+            "../escape".to_string(),
+            "bad?query=1".to_string(),
+            "yard".to_string(),
+        ];
+
+        assert_eq!(resolve_camera_list(&discovered, &cfg), vec!["front", "yard"]);
+    }
+
+    #[test]
+    fn skipped_slot_suppresses_retry_until_next_slot_or_force() {
+        let cfg = test_config();
+        let cams = vec!["yard".to_string()];
+        let mut state = State::default();
+        state.last_skipped_slot.insert("yard".to_string(), 900);
+        state
+            .last_skipped_slot
+            .insert(birdseye_state_key("birdseye"), 900);
+
+        // effective_now = 960 -> still slot 900 for yard (15m) and birdseye (15m)
+        let same_slot = build_tick_plan(1020, &cams, &cfg, &state, false);
+        assert!(!same_slot.has_work());
+
+        // force overrides last_skipped_slot
+        let forced = build_tick_plan(1020, &cams, &cfg, &state, true);
+        assert!(forced.archive_targets.contains_key("yard"));
+        assert!(forced.birdseye.is_some());
+
+        // effective_now = 1800 -> next slot triggers again
+        let next_slot = build_tick_plan(1860, &cams, &cfg, &state, false);
+        assert_eq!(next_slot.archive_targets.get("yard"), Some(&1800));
+        assert_eq!(next_slot.birdseye.unwrap().slot_epoch, 1800);
     }
 }

@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
 
 use crate::config::StorageLayout;
-use crate::state::{ensure_private_dir, set_private_file_permissions};
+use crate::state::{ensure_private_dir, write_private_file};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -40,32 +40,31 @@ pub fn write_atomic_to_queue(
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_file = state_tmp_dir.join(format!("{}-{seq}.tmp", std::process::id()));
-    fs::write(&tmp_file, bytes)
-        .with_context(|| format!("failed to write staged file {}", tmp_file.display()))?;
-    set_private_file_permissions(&tmp_file);
+    write_private_file(&tmp_file, bytes, false)?;
 
     match fs::rename(&tmp_file, &dest) {
         Ok(()) => Ok(dest),
         Err(err) => {
-            // Handle cross-device rename (EXDEV) by writing a .part file beside dest and renaming.
             let _ = fs::remove_file(&tmp_file);
-            if err.raw_os_error() == Some(18) {
-                let mut part_name = dest
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_os_string();
+
+            // Handle cross-device rename (EXDEV) by writing a .part file beside dest and renaming
+            if err.kind() == std::io::ErrorKind::CrossesDevices {
+                let mut part_name = dest.file_name().unwrap_or_default().to_os_string();
                 part_name.push(".part");
                 let part_path = dest.with_file_name(part_name);
-                fs::write(&part_path, bytes)
-                    .with_context(|| format!("failed to write part file {}", part_path.display()))?;
-                set_private_file_permissions(&part_path);
-                fs::rename(&part_path, &dest).with_context(|| {
-                    format!(
-                        "failed to finalize {} from {}",
-                        dest.display(),
-                        part_path.display()
-                    )
-                })?;
+                write_private_file(&part_path, bytes, false)?;
+
+                if let Err(rename_err) = fs::rename(&part_path, &dest) {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(rename_err).with_context(|| {
+                        format!(
+                            "failed to finalize {} from {}",
+                            dest.display(),
+                            part_path.display()
+                        )
+                    });
+                }
+
                 Ok(dest)
             } else {
                 Err(err).with_context(|| {
@@ -145,6 +144,21 @@ mod tests {
 
         // .part files are ignored by count_queued_files
         fs::write(queue_dir.join("ignored.part"), b"partial").unwrap();
+        assert_eq!(count_queued_files(&queue_dir), 1);
+    }
+
+    #[test]
+    fn atomic_write_overwrites_cleanly_without_leftover_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue_dir = dir.path().join("queue");
+        let tmp_dir = dir.path().join("tmp");
+        let rel = PathBuf::from("2026-12/2026-12-29/yard/yard_2026-12-29_14-15-00.jpg");
+
+        write_atomic_to_queue(&queue_dir, &tmp_dir, &rel, b"first").unwrap();
+        let written = write_atomic_to_queue(&queue_dir, &tmp_dir, &rel, b"second").unwrap();
+
+        assert_eq!(fs::read(&written).unwrap(), b"second");
+        assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0);
         assert_eq!(count_queued_files(&queue_dir), 1);
     }
 }

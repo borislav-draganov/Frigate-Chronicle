@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::thread;
 use std::time::Duration;
 
@@ -66,11 +65,24 @@ pub struct FrigateClient {
 
 impl FrigateClient {
     pub fn new(base_url: &str, timeout: Duration, retries: usize, retry_delay: Duration) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(timeout.min(Duration::from_secs(10)))
-            .timeout_read(timeout)
-            .timeout_write(timeout)
+        // Reuse ring (already pulled by rustls-platform-verifier) to avoid compiling aws-lc-sys alongside it
+        #[allow(deprecated)]
+        let crypto = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .unversioned_rustls_crypto_provider(crypto)
             .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_resolve(Some(timeout.min(Duration::from_secs(10))))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
+            .timeout_recv_response(Some(timeout))
+            .timeout_recv_body(Some(timeout))
+            .timeout_send_request(Some(timeout))
+            .timeout_send_body(Some(timeout))
+            .tls_config(tls)
+            .build()
+            .into();
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             agent,
@@ -185,21 +197,32 @@ impl FrigateClient {
         for attempt in 1..=attempts {
             match self.agent.get(url).call() {
                 Ok(response) => {
-                    let mut buf = Vec::new();
-                    response
-                        .into_reader()
-                        .take(MAX_RESPONSE_BYTES)
-                        .read_to_end(&mut buf)
-                        .with_context(|| format!("failed reading response body from {url}"))?;
-                    if buf.is_empty() {
-                        last_err = Some(anyhow::anyhow!("empty response body from {url}"));
-                    } else {
-                        return Ok(buf);
+                    match response
+                        .into_body()
+                        .with_config()
+                        .limit(MAX_RESPONSE_BYTES)
+                        .read_to_vec()
+                    {
+                        Ok(buf) if !buf.is_empty() => return Ok(buf),
+                        Ok(_) => {
+                            last_err = Some(anyhow::anyhow!("empty response body from {url}"));
+                        }
+                        Err(err) => {
+                            let retryable = should_retry_ureq_error(&err);
+                            last_err = Some(anyhow::anyhow!(
+                                "failed reading response body from {url}: {err}"
+                            ));
+
+                            if !retryable {
+                                break;
+                            }
+                        }
                     }
                 }
                 Err(err) => {
                     let retryable = should_retry_ureq_error(&err);
                     last_err = Some(anyhow::anyhow!("{err}"));
+
                     if !retryable {
                         break;
                     }
@@ -221,8 +244,13 @@ fn should_retry_status(status: u16) -> bool {
 
 fn should_retry_ureq_error(err: &ureq::Error) -> bool {
     match err {
-        ureq::Error::Transport(_) => true,
-        ureq::Error::Status(code, _) => should_retry_status(*code),
+        ureq::Error::StatusCode(code) => should_retry_status(*code),
+        ureq::Error::Timeout(_)
+        | ureq::Error::Io(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound
+        | ureq::Error::BodyStalled => true,
+        _ => false,
     }
 }
 
@@ -285,5 +313,159 @@ mod tests {
         assert!(should_retry_status(500));
         assert!(should_retry_status(502));
         assert!(should_retry_status(503));
+    }
+
+    fn spawn_mock_server(
+        responses: Vec<(&'static str, &'static str, Vec<u8>)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs_clone = Arc::clone(&requests);
+
+        let handle = thread::spawn(move || {
+            for (status, content_type, body) in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                reqs_clone.lock().unwrap().push(path);
+
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+
+                let mut writer = stream;
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                writer.write_all(header.as_bytes()).unwrap();
+                writer.write_all(&body).unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        (format!("http://{addr}"), requests, handle)
+    }
+
+    #[test]
+    fn fetch_snapshot_returns_recording_on_200_jpeg() {
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let (url, reqs, handle) = spawn_mock_server(vec![("200 OK", "image/jpeg", jpeg.clone())]);
+        let client = FrigateClient::new(&url, Duration::from_secs(5), 0, Duration::ZERO);
+
+        let outcome = client
+            .fetch_snapshot("yard", 1800, 90, Some(5.0), true)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(reqs.lock().unwrap().as_slice(), ["/api/yard/recordings/1800/snapshot.jpg"]);
+
+        match outcome {
+            FetchOutcome::Captured(frame) => {
+                assert_eq!(frame.kind, FrameKind::Recording);
+                assert_eq!(frame.captured_at, 1800);
+                assert_eq!(frame.bytes, jpeg);
+            }
+            FetchOutcome::SkippedOffline => panic!("expected recording frame"),
+        }
+    }
+
+    #[test]
+    fn fetch_snapshot_falls_back_to_latest_when_online() {
+        let live_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x20];
+        let (url, reqs, handle) = spawn_mock_server(vec![
+            ("404 Not Found", "text/plain", b"missing".to_vec()),
+            ("200 OK", "image/jpeg", live_jpeg.clone()),
+        ]);
+        let client = FrigateClient::new(&url, Duration::from_secs(5), 2, Duration::ZERO);
+
+        let outcome = client
+            .fetch_snapshot("yard", 1800, 85, Some(5.0), true)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(
+            reqs.lock().unwrap().as_slice(),
+            [
+                "/api/yard/recordings/1800/snapshot.jpg",
+                "/api/yard/latest.jpg?quality=85"
+            ]
+        );
+
+        match outcome {
+            FetchOutcome::Captured(frame) => {
+                assert_eq!(frame.kind, FrameKind::LiveFallback);
+                assert_eq!(frame.bytes, live_jpeg);
+            }
+            FetchOutcome::SkippedOffline => panic!("expected live fallback frame"),
+        }
+    }
+
+    #[test]
+    fn fetch_snapshot_skips_offline_without_hitting_latest() {
+        let (url, reqs, handle) = spawn_mock_server(vec![(
+            "404 Not Found",
+            "text/plain",
+            b"missing".to_vec(),
+        )]);
+        let client = FrigateClient::new(&url, Duration::from_secs(5), 2, Duration::ZERO);
+
+        let outcome = client
+            .fetch_snapshot("yard", 1800, 90, Some(0.0), true)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(
+            reqs.lock().unwrap().as_slice(),
+            ["/api/yard/recordings/1800/snapshot.jpg"]
+        );
+        assert!(matches!(outcome, FetchOutcome::SkippedOffline));
+    }
+
+    #[test]
+    fn retries_500_but_not_404_and_rejects_non_jpeg() {
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        let (url, reqs, handle) = spawn_mock_server(vec![
+            ("500 Internal Server Error", "text/plain", b"oops".to_vec()),
+            ("200 OK", "image/jpeg", jpeg.clone()),
+        ]);
+        let client = FrigateClient::new(&url, Duration::from_secs(5), 2, Duration::ZERO);
+        let body = client.fetch_jpeg(&format!("{url}/test.jpg")).unwrap();
+        handle.join().unwrap();
+        assert_eq!(body, jpeg);
+        assert_eq!(reqs.lock().unwrap().len(), 2);
+
+        let (url2, reqs2, handle2) = spawn_mock_server(vec![(
+            "404 Not Found",
+            "text/plain",
+            b"not found".to_vec(),
+        )]);
+        let client2 = FrigateClient::new(&url2, Duration::from_secs(5), 2, Duration::ZERO);
+        assert!(client2.fetch_jpeg(&format!("{url2}/missing.jpg")).is_err());
+        handle2.join().unwrap();
+        assert_eq!(reqs2.lock().unwrap().len(), 1);
+
+        let (url3, _reqs3, handle3) = spawn_mock_server(vec![(
+            "200 OK",
+            "text/html",
+            b"<html>not a jpeg</html>".to_vec(),
+        )]);
+        let client3 = FrigateClient::new(&url3, Duration::from_secs(5), 0, Duration::ZERO);
+        assert!(client3.fetch_jpeg(&format!("{url3}/html.jpg")).is_err());
+        handle3.join().unwrap();
     }
 }

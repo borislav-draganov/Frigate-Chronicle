@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use anyhow::{bail, Context, Result};
 use chrono::{Local, TimeZone};
@@ -5,10 +8,15 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
+use tracing::warn;
 
 use crate::config::{BirdseyeConfig, LabelPosition};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/LiberationMono-Bold.ttf");
+
+static EMBEDDED_FONT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
+    FontRef::try_from_slice(FONT_BYTES).expect("embedded LiberationMono-Bold font must be valid")
+});
 
 const BG_COLOR: Rgb<u8> = Rgb([18, 18, 18]);
 const TILE_BG_COLOR: Rgb<u8> = Rgb([26, 26, 28]);
@@ -18,11 +26,16 @@ const TEXT_MUTED: [u8; 3] = [180, 180, 188];
 const TEXT_OFFLINE: [u8; 3] = [235, 95, 85];
 
 #[derive(Debug, Clone)]
-pub struct BirdseyeTileInput {
+pub struct BirdseyeTileInput<'a> {
     pub camera: String,
-    pub image_bytes: Option<Vec<u8>>,
+    pub image_bytes: Option<Cow<'a, [u8]>>,
     pub captured_at: Option<i64>,
     pub tag: Option<&'static str>,
+}
+
+pub struct ComposedBirdseye {
+    pub jpeg: Vec<u8>,
+    pub decoded_tiles: usize,
 }
 
 pub fn auto_grid(count: usize, configured_cols: u32) -> (u32, u32) {
@@ -36,23 +49,30 @@ pub fn auto_grid(count: usize, configured_cols: u32) -> (u32, u32) {
     (cols, rows)
 }
 
-pub fn compose_birdseye(tiles: &[BirdseyeTileInput], cfg: &BirdseyeConfig) -> Result<Vec<u8>> {
+pub fn compose_birdseye(
+    tiles: &[BirdseyeTileInput<'_>],
+    cfg: &BirdseyeConfig,
+) -> Result<ComposedBirdseye> {
     if tiles.is_empty() {
         bail!("cannot compose birdseye with zero cameras");
     }
 
-    let font = FontRef::try_from_slice(FONT_BYTES)
-        .context("failed to load embedded LiberationMono-Bold font")?;
-
+    let font = &*EMBEDDED_FONT;
     let (cols, rows) = auto_grid(tiles.len(), cfg.columns);
     let tw = cfg.tile_width;
     let th = cfg.tile_height;
     let gap = cfg.gap;
 
-    let canvas_w = cols * tw + cols.saturating_add(1) * gap;
-    let canvas_h = rows * th + rows.saturating_add(1) * gap;
+    let canvas_w = cols
+        .checked_mul(tw)
+        .and_then(|w| cols.checked_add(1)?.checked_mul(gap)?.checked_add(w))
+        .context("birdseye canvas width overflow")?;
+    let canvas_h = rows
+        .checked_mul(th)
+        .and_then(|h| rows.checked_add(1)?.checked_mul(gap)?.checked_add(h))
+        .context("birdseye canvas height overflow")?;
 
-    let rendered_tiles: Vec<RgbImage> = tiles
+    let rendered_tiles: Vec<(RgbImage, bool)> = tiles
         .par_iter()
         .map(|tile| {
             render_tile(
@@ -62,18 +82,25 @@ pub fn compose_birdseye(tiles: &[BirdseyeTileInput], cfg: &BirdseyeConfig) -> Re
                 cfg.label,
                 cfg.label_position,
                 cfg.offline_placeholder,
-                &font,
+                font,
             )
         })
         .collect();
 
+    let decoded_tiles = rendered_tiles.iter().filter(|(_, ok)| *ok).count();
+
+    if decoded_tiles == 0 {
+        bail!("no valid camera frames could be decoded for birdseye");
+    }
+
     let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
-    for (idx, tile_img) in rendered_tiles.iter().enumerate() {
+
+    for (idx, (tile_img, _)) in rendered_tiles.iter().enumerate() {
         let col = (idx as u32) % cols;
         let row = (idx as u32) / cols;
         let x = (gap + col * (tw + gap)) as i64;
         let y = (gap + row * (th + gap)) as i64;
-        imageops::overlay(&mut canvas, tile_img, x, y);
+        imageops::replace(&mut canvas, tile_img, x, y);
     }
 
     let mut out = Vec::new();
@@ -82,33 +109,46 @@ pub fn compose_birdseye(tiles: &[BirdseyeTileInput], cfg: &BirdseyeConfig) -> Re
         .encode_image(&canvas)
         .context("failed to encode birdseye JPEG")?;
 
-    Ok(out)
+    Ok(ComposedBirdseye {
+        jpeg: out,
+        decoded_tiles,
+    })
 }
 
 fn render_tile(
-    tile: &BirdseyeTileInput,
+    tile: &BirdseyeTileInput<'_>,
     tile_w: u32,
     tile_h: u32,
     draw_label: bool,
     label_position: LabelPosition,
     offline_placeholder: bool,
     font: &FontRef<'_>,
-) -> RgbImage {
-    let decoded = tile
-        .image_bytes
-        .as_deref()
-        .and_then(|bytes| image::load_from_memory(bytes).ok())
-        .map(|img| img.to_rgb8());
+) -> (RgbImage, bool) {
+    let decoded = match tile.image_bytes.as_deref() {
+        Some(bytes) => match image::load_from_memory(bytes) {
+            Ok(img) => Some(img.to_rgb8()),
+            Err(err) => {
+                warn!(
+                    camera = %tile.camera,
+                    error = %err,
+                    "failed to decode tile JPEG; rendering offline placeholder"
+                );
+                None
+            }
+        },
+        None => None,
+    };
 
     let Some(src) = decoded else {
         let mut canvas = RgbImage::from_pixel(tile_w, tile_h, OFFLINE_BG_COLOR);
+
         if offline_placeholder {
             draw_offline_text(&mut canvas, &tile.camera, font);
         }
-        return canvas;
+
+        return (canvas, false);
     };
 
-    let mut canvas = RgbImage::from_pixel(tile_w, tile_h, TILE_BG_COLOR);
     let (dst_w, dst_h) = fit_within(src.width(), src.height(), tile_w, tile_h);
     let resized = if dst_w == src.width() && dst_h == src.height() {
         src
@@ -116,16 +156,22 @@ fn render_tile(
         imageops::resize(&src, dst_w, dst_h, FilterType::CatmullRom)
     };
 
-    let offset_x = ((tile_w - dst_w) / 2) as i64;
-    let offset_y = ((tile_h - dst_h) / 2) as i64;
-    imageops::overlay(&mut canvas, &resized, offset_x, offset_y);
+    let mut canvas = if dst_w == tile_w && dst_h == tile_h {
+        resized
+    } else {
+        let mut bg = RgbImage::from_pixel(tile_w, tile_h, TILE_BG_COLOR);
+        let offset_x = ((tile_w - dst_w) / 2) as i64;
+        let offset_y = ((tile_h - dst_h) / 2) as i64;
+        imageops::replace(&mut bg, &resized, offset_x, offset_y);
+        bg
+    };
 
     if draw_label {
         let label = format_tile_label(&tile.camera, tile.captured_at, tile.tag);
         draw_label_pill(&mut canvas, &label, label_position, font);
     }
 
-    canvas
+    (canvas, true)
 }
 
 fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -154,12 +200,20 @@ fn draw_offline_text(canvas: &mut RgbImage, camera: &str, font: &FontRef<'_>) {
     let w = canvas.width() as f32;
     let h = canvas.height() as f32;
 
-    let title_px = (h * 0.085).clamp(18.0, 54.0);
+    let mut title_px = (h * 0.085).clamp(18.0, 54.0);
     let sub_px = (h * 0.048).clamp(12.0, 32.0);
-    let title_scale = PxScale::from(title_px);
+    let mut title_scale = PxScale::from(title_px);
     let sub_scale = PxScale::from(sub_px);
 
-    let title_w = measure_text_width(font, camera, title_scale);
+    let mut title_w = measure_text_width(font, camera, title_scale);
+    let max_title_w = w * 0.9;
+
+    if title_w > max_title_w && title_w > 0.0 {
+        title_px = (title_px * (max_title_w / title_w)).max(12.0);
+        title_scale = PxScale::from(title_px);
+        title_w = measure_text_width(font, camera, title_scale);
+    }
+
     let sub_text = "OFFLINE";
     let sub_w = measure_text_width(font, sub_text, sub_scale);
 
@@ -333,13 +387,13 @@ mod tests {
         let tiles = vec![
             BirdseyeTileInput {
                 camera: "yard".to_string(),
-                image_bytes: Some(synthetic_jpeg(640, 480, [40, 120, 60])),
+                image_bytes: Some(Cow::Owned(synthetic_jpeg(640, 480, [40, 120, 60]))),
                 captured_at: Some(1_767_016_500),
                 tag: None,
             },
             BirdseyeTileInput {
                 camera: "garage".to_string(),
-                image_bytes: Some(synthetic_jpeg(896, 512, [60, 80, 140])),
+                image_bytes: Some(Cow::Owned(synthetic_jpeg(896, 512, [60, 80, 140]))),
                 captured_at: Some(1_767_016_500),
                 tag: Some("LIVE"),
             },
@@ -351,26 +405,49 @@ mod tests {
             },
         ];
 
-        let jpeg = compose_birdseye(&tiles, &cfg).unwrap();
-        let decoded = image::load_from_memory(&jpeg).unwrap();
+        let composed = compose_birdseye(&tiles, &cfg).unwrap();
+        assert_eq!(composed.decoded_tiles, 2);
+
+        let decoded = image::load_from_memory(&composed.jpeg).unwrap();
         // 3 tiles -> 2x2 grid: 2*320 + 3*4 = 652, 2*180 + 3*4 = 372
         assert_eq!(decoded.width(), 652);
         assert_eq!(decoded.height(), 372);
     }
 
     #[test]
+    fn errors_when_no_tiles_decode() {
+        let cfg = BirdseyeConfig {
+            tile_width: 320,
+            tile_height: 180,
+            gap: 4,
+            ..BirdseyeConfig::default()
+        };
+        let tiles = vec![BirdseyeTileInput {
+            camera: "yard".to_string(),
+            image_bytes: Some(Cow::Borrowed(b"corrupt-jpeg-data")),
+            captured_at: Some(1_767_016_500),
+            tag: None,
+        }];
+
+        assert!(compose_birdseye(&tiles, &cfg).is_err());
+    }
+
+    #[test]
     fn label_can_be_disabled_and_positioned() {
-        let font = FontRef::try_from_slice(FONT_BYTES).unwrap();
+        let font = &*EMBEDDED_FONT;
         let bg = [200u8, 200, 200];
         let tile = BirdseyeTileInput {
             camera: "yard".to_string(),
-            image_bytes: Some(synthetic_jpeg(640, 360, bg)),
+            image_bytes: Some(Cow::Owned(synthetic_jpeg(640, 360, bg))),
             captured_at: None,
             tag: None,
         };
 
-        // Disabled label leaves all six anchor regions untouched (bright gray).
-        let no_label = render_tile(&tile, 640, 360, false, LabelPosition::BottomLeft, true, &font);
+        // Disabled label leaves all six anchor regions untouched (bright gray)
+        let (no_label, decoded) =
+            render_tile(&tile, 640, 360, false, LabelPosition::BottomLeft, true, font);
+        assert!(decoded);
+
         let region_has_dark_pill = |img: &RgbImage, cx: u32, cy: u32| -> bool {
             (cx.saturating_sub(6)..=(cx + 6).min(img.width() - 1)).any(|x| {
                 (cy.saturating_sub(6)..=(cy + 6).min(img.height() - 1))
@@ -392,9 +469,10 @@ mod tests {
             );
         }
 
-        // Each label position darkens its own anchor region and leaves all other anchors bright.
+        // Each label position darkens its own anchor region and leaves all other anchors bright
         for (pos, (tx, ty)) in sample_points {
-            let img = render_tile(&tile, 640, 360, true, pos, true, &font);
+            let (img, decoded) = render_tile(&tile, 640, 360, true, pos, true, font);
+            assert!(decoded);
             assert!(
                 region_has_dark_pill(&img, tx, ty),
                 "expected darkened label pill near ({tx},{ty}) for {pos:?}"

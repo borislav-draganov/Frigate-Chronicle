@@ -262,12 +262,15 @@ where
     Ok(out)
 }
 
-fn is_valid_path_segment(name: &str) -> bool {
+pub(crate) fn is_valid_path_segment(name: &str) -> bool {
     !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
         && name != "."
         && name != ".."
+        && !name.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%')
+        })
 }
 
 impl Config {
@@ -299,35 +302,40 @@ impl Config {
     }
 
     fn apply_env_overrides(&mut self) {
-        if let Ok(val) = std::env::var("FRIGATE_URL") {
-            if !val.trim().is_empty() {
-                self.frigate.url = val.trim().to_string();
-            }
+        if let Ok(val) = std::env::var("FRIGATE_URL")
+            && !val.trim().is_empty()
+        {
+            self.frigate.url = val.trim().to_string();
         }
-        if let Ok(val) = std::env::var("RCLONE_CONFIG") {
-            if !val.trim().is_empty() {
-                self.rclone.config = PathBuf::from(val.trim());
-            }
+
+        if let Ok(val) = std::env::var("RCLONE_CONFIG")
+            && !val.trim().is_empty()
+        {
+            self.rclone.config = PathBuf::from(val.trim());
         }
-        if let Ok(val) = std::env::var("RCLONE_REMOTE") {
-            if !val.trim().is_empty() {
-                self.rclone.remote = val.trim().to_string();
-            }
+
+        if let Ok(val) = std::env::var("RCLONE_REMOTE")
+            && !val.trim().is_empty()
+        {
+            self.rclone.remote = val.trim().to_string();
         }
-        if let Ok(val) = std::env::var("RCLONE_DEST") {
-            if !val.trim().is_empty() {
-                self.rclone.dest = val.trim().to_string();
-            }
+
+        if let Ok(val) = std::env::var("RCLONE_DEST")
+            && !val.trim().is_empty()
+        {
+            self.rclone.dest = val.trim().to_string();
         }
-        if let Ok(val) = std::env::var("STORAGE_QUEUE_DIR") {
-            if !val.trim().is_empty() {
-                self.storage.queue_dir = PathBuf::from(val.trim());
-            }
+
+        if let Ok(val) = std::env::var("STORAGE_QUEUE_DIR")
+            && !val.trim().is_empty()
+        {
+            self.storage.queue_dir = PathBuf::from(val.trim());
         }
-        if let Ok(val) = std::env::var("STORAGE_STATE_DIR") {
-            if !val.trim().is_empty() {
-                self.storage.state_dir = PathBuf::from(val.trim());
-            }
+
+        if let Ok(val) = std::env::var("STORAGE_STATE_DIR")
+            && !val.trim().is_empty()
+        {
+            self.storage.state_dir = PathBuf::from(val.trim());
         }
     }
 
@@ -366,13 +374,27 @@ impl Config {
         if self.frigate.max_workers == 0 {
             bail!("frigate.max_workers must be >= 1");
         }
+
+        if i64::try_from(self.frigate.recording_delay.as_secs()).is_err() {
+            bail!("frigate.recording_delay exceeds supported range");
+        }
+
+        if i64::try_from(self.cameras.default_interval.as_secs()).is_err() {
+            bail!("cameras.default_interval exceeds supported range");
+        }
+
         if self.cameras.default_interval < Duration::from_secs(10) {
             bail!(
                 "cameras.default_interval must be >= 10s (got {})",
                 humantime::format_duration(self.cameras.default_interval)
             );
         }
+
         for (cam, dur) in &self.cameras.intervals {
+            if i64::try_from(dur.as_secs()).is_err() {
+                bail!("cameras.intervals.{cam} exceeds supported range");
+            }
+
             if *dur < Duration::from_secs(10) {
                 bail!(
                     "cameras.intervals.{cam} must be >= 10s (got {})",
@@ -395,7 +417,12 @@ impl Config {
                     self.birdseye.name
                 );
             }
+
             if let BirdseyeSchedule::Duration(dur) = self.birdseye.interval {
+                if i64::try_from(dur.as_secs()).is_err() {
+                    bail!("birdseye.interval exceeds supported range");
+                }
+
                 if dur < Duration::from_secs(10) {
                     bail!(
                         "birdseye.interval must be >= 10s (got {})",
@@ -403,9 +430,19 @@ impl Config {
                     );
                 }
             }
-            if self.birdseye.tile_width < 64 || self.birdseye.tile_height < 64 {
-                bail!("birdseye.tile_width and tile_height must be >= 64");
+
+            if self.birdseye.tile_width < 64
+                || self.birdseye.tile_height < 64
+                || self.birdseye.tile_width > 8192
+                || self.birdseye.tile_height > 8192
+            {
+                bail!("birdseye.tile_width and tile_height must be in 64..=8192");
             }
+
+            if self.birdseye.gap > 512 {
+                bail!("birdseye.gap must be <= 512 (got {})", self.birdseye.gap);
+            }
+
             if !(1..=100).contains(&self.birdseye.jpeg_quality) {
                 bail!(
                     "birdseye.jpeg_quality must be in 1..=100 (got {})",
@@ -413,6 +450,11 @@ impl Config {
                 );
             }
         }
+
+        if i64::try_from(self.rclone.upload_interval.as_secs()).is_err() {
+            bail!("rclone.upload_interval exceeds supported range");
+        }
+
         if self.rclone.enabled && self.rclone.transfers == 0 {
             bail!("rclone.transfers must be >= 1 when rclone.enabled = true");
         }
@@ -570,5 +612,45 @@ include = ["front", "../escape"]
         .unwrap();
         let err = Config::load(f2.path(), false).unwrap_err();
         assert!(err.to_string().contains("invalid camera name"));
+    }
+
+    #[test]
+    fn validates_path_segment_characters() {
+        assert!(is_valid_path_segment("front_yard-1"));
+        assert!(is_valid_path_segment("cam.01"));
+
+        for invalid in ["", ".", "..", "a/b", "a\\b", "cam?x=1", "cam#frag", "cam%20", "bad cam", "bad\ncam"] {
+            assert!(
+                !is_valid_path_segment(invalid),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_birdseye_dimensions() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"
+[birdseye]
+tile_width = 9000
+"#
+        )
+        .unwrap();
+        let err = Config::load(f.path(), false).unwrap_err();
+        assert!(err.to_string().contains("64..=8192"));
+
+        let mut f2 = NamedTempFile::new().unwrap();
+        writeln!(
+            f2,
+            r#"
+[birdseye]
+gap = 600
+"#
+        )
+        .unwrap();
+        let err = Config::load(f2.path(), false).unwrap_err();
+        assert!(err.to_string().contains("gap"));
     }
 }
