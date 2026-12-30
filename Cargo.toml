@@ -1,0 +1,31 @@
+[package]
+name = "frigate-chronicle"
+version = "0.1.0"
+edition = "2021"
+description = "Periodic Frigate camera snapshot archiver with birdseye grid stitching and rclone sync"
+license = "AGPL-3.0-or-later"
+
+[[bin]]
+name = "frigate-chronicle"
+path = "src/main.rs"
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+ctrlc = { version = "3", features = ["termination"] }
+fs2 = "0.4"
+humantime = "2"
+humantime-serde = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[dev-dependencies]
+tempfile = "3"
